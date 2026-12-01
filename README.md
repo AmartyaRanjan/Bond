@@ -7,6 +7,7 @@ Framework-neutral RAG building blocks, with adapters for LangChain, LangGraph an
 - **Retrieval:** vector / lexical / hybrid (RRF or weighted), MMR, rerankers
 - **RAG steps:** query rewriting, evidence evaluation, cited synthesis, bounded pipeline with failure notes
 - **Stores:** memory, SQLite, Qdrant, OpenSearch, Postgres (pgvector)
+- **Providers:** `create_llm("anthropic:...")` / `openai:` / `google:` / `huggingface:` / `ollama:` / `vllm:` / any OpenAI-compatible URL; `create_embedder("local:...")`
 - **Web search:** Tavily, SearXNG
 - **Adapters:** `bond.adapters.langchain`, `bond.adapters.langgraph`, `bond.adapters.draco`
 
