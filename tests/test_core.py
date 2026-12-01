@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from bond import (BM25Index, EvidenceEvaluator, FlatIndex, HNSWIndex, LexicalReranker, MemoryStore, QueryRewriter,
-                  RAGPipeline, Retriever, SQLiteStore, Synthesizer, cosine, create_store, dot, euclidean, ingest, mmr,
+                  Retriever, SQLiteStore, Synthesizer, cosine, create_store, dot, euclidean, ingest, mmr,
                   split_text, weighted_fusion)
 from bond.stores.qdrant import QdrantStore
 from bond.testing import HashEmbedder, ScriptedLLM
@@ -116,6 +116,7 @@ def test_fusion_and_mmr():
 
 
 def llm_for(sufficient_after: int):
+    """Scripted LLM answering the three RAG roles by system prompt."""
     n = {"eval": 0}
     def fn(prompt, system):
         if "rewrite search queries" in (system or ""):
@@ -128,37 +129,28 @@ def llm_for(sufficient_after: int):
     return ScriptedLLM(fn)
 
 
-def pipeline(llm, store, e, **kw):
-    return RAGPipeline(Retriever(store, e, k=3), EvidenceEvaluator(llm), QueryRewriter(llm), Synthesizer(llm), **kw)
-
-
-async def test_pipeline_reformulates_and_cites():
-    e, s = HashEmbedder(), MemoryStore(HashEmbedder().dim)
-    await ingest(s, e, DOCS)
-    ans = await pipeline(llm_for(2), s, e).run("who made python?")
-    assert ans.assessment.sufficient and ans.citations and "[9]" not in ans.text
+async def test_synthesizer_cites_and_drops_invalid_markers():
+    ev = [Evidence("python", "Python was created by Guido van Rossum.", "c1", 0.9, "py.pdf")]
+    ans = await Synthesizer(llm_for(1)).synthesize("who made python?", ev)
+    assert [c.marker for c in ans.citations] == [1] and ans.citations[0].source == "py.pdf" and "[9]" not in ans.text
     assert any("invalid citation" in n for n in ans.notes)
+    none = await Synthesizer(ScriptedLLM(["no markers here"])).synthesize("q", ev)
+    assert none.citations == [] and any("no citations" in n for n in none.notes)
+    empty = await Synthesizer(ScriptedLLM(["x"])).synthesize("q", [])
+    assert "could not find" in empty.text and empty.notes == ["no evidence"]
 
 
-async def test_pipeline_limit_and_web_fallback():
-    e, s = HashEmbedder(), MemoryStore(HashEmbedder().dim)
-    await ingest(s, e, DOCS)
-
-    class Web:
-        async def search(self, q, k=5): return [Evidence("http://x", "web says Guido", "http://x", None, "http://x")]
-    ans = await pipeline(llm_for(99), s, e, max_iterations=2, web=Web()).run("who made python?")
-    assert any("iteration limit" in n for n in ans.notes) and any("web search" in n for n in ans.notes)
-
-    class Boom:
-        async def search(self, q, k=5): raise RuntimeError("down")
-    ans = await pipeline(llm_for(99), s, e, max_iterations=1, web=Boom()).run("q")
-    assert any("web search failed" in n for n in ans.notes) and ans.text
+async def test_rewriter_avoids_repeats_and_fails_soft():
+    llm = llm_for(1)
+    assert await QueryRewriter(llm).rewrite("q", previous=["other"], missing="m") == ["Guido van Rossum creator"]
+    assert await QueryRewriter(llm).rewrite("q", previous=["Guido van Rossum creator"], missing="m") == ["q m"]  # repeat filtered -> fallback
+    assert await QueryRewriter(ScriptedLLM(["garbage"])).rewrite("q", missing="") == []  # nothing useful to try
 
 
-async def test_empty_and_bad_llm():
-    e, s = HashEmbedder(), MemoryStore(HashEmbedder().dim)
-    ans = await pipeline(ScriptedLLM(["not json"]), s, e).run("anything")
-    assert "could not find" in ans.text
-    await ingest(s, e, DOCS)
-    a = await EvidenceEvaluator(ScriptedLLM(["garbage"])).evaluate("q", [Evidence("d", "t", "c", 0.8)])
+async def test_evaluator_llm_and_heuristic_fallback():
+    ev = [Evidence("d", "t", "c", 0.8)]
+    assert (await EvidenceEvaluator(llm_for(1)).evaluate("q", ev)).sufficient
+    assert not (await EvidenceEvaluator(llm_for(99)).evaluate("q", ev)).sufficient
+    a = await EvidenceEvaluator(ScriptedLLM(["garbage"])).evaluate("q", ev)
     assert a.sufficient and "heuristic" in a.reason
+    assert (await EvidenceEvaluator(llm_for(1)).evaluate("q", [])).reason == "empty"

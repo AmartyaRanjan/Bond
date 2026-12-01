@@ -1,26 +1,62 @@
-"""BOND <-> Draco. Needs `pip install draco-harness`.
+"""BOND <-> Draco. Needs `pip install draco-harness`. BOND adds RAG capability; Draco keeps everything about running it.
 
-* `DracoRetriever`  makes a BOND retriever satisfy `draco.adapters.retrieval.Retriever`, so Draco's
-                    `retrieval_workload` applies its authorization and tracing around it.
-* `register_tools`  registers `knowledge_search` / `web_search` as policy-guarded Draco tools.
-* `pipeline_workload` / `graph_workload` expose a BOND pipeline or compiled LangGraph as a Draco workload
-                    (register it with `Harness.register` or `AgentRegistry.register`)."""
+* `DracoLLM`       a Draco `ModelProvider` as a BOND `LLM`. Each call is budget-charged, traced, cancellable and retried
+                   by Draco (`generate` + `call_with_retry`). Build one per execution, from the workload's `ctx`.
+* `DracoEmbedder`  a BOND embedder run under Draco's retry and cancellation.
+* `DracoRetriever` a BOND retriever as `draco.adapters.retrieval.Retriever`, so Draco's `retrieval_workload` applies
+                   authorization and tracing around it.
+* `register_tools` `knowledge_search` / `web_search` as policy-guarded Draco tools.
+
+Routing, handoffs, budgets, deadlines and graph execution are Draco's (`Router`, `Harness`, `graph_workload`); not repeated here."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict
-from typing import Any
 
 from bond.errors import MissingDependency
 
 try:
+    from draco.adapters.model_provider import ModelProvider, ModelRequest
+    from draco.adapters.model_provider import generate as draco_generate
     from draco.adapters.retrieval import Evidence as DracoEvidence
     from draco.adapters.retrieval import RetrievalResult
     from draco.core.context import ExecutionContext
-    from draco.core.errors import ContractError
+    from draco.harness.instrument import call_with_retry
     from draco.tools import ToolFailure, ToolRegistry, native_tool
     from pydantic import BaseModel, Field
 except ImportError as e:  # pragma: no cover
     raise MissingDependency("pip install draco-harness") from e
+
+
+def _retryable(exc: BaseException) -> bool:
+    return bool(getattr(exc, "retryable", False))
+
+
+class DracoLLM:
+    """BOND `LLM` backed by a Draco provider, e.g. `OpenAICompatProvider("http://localhost:11434/v1", model="llama3.1")`."""
+    def __init__(self, provider: ModelProvider, ctx: ExecutionContext, *, model: str | None = None,
+                 params: dict | None = None, max_attempts: int = 3):
+        self.provider, self.ctx, self.model, self.params, self.max_attempts = provider, ctx, model, params or {}, max_attempts
+
+    async def complete(self, prompt: str, *, system: str | None = None) -> str:
+        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        req = ModelRequest(msgs, self.model, dict(self.params))
+        resp = await call_with_retry(self.ctx, lambda: draco_generate(self.ctx, self.provider, req),
+                                     max_attempts=self.max_attempts)
+        return resp.text
+
+
+class DracoEmbedder:
+    """Runs any BOND embedder under Draco's cancellation check and retry (transient `EmbeddingError`s only)."""
+    def __init__(self, embedder, ctx: ExecutionContext, max_attempts: int = 3):
+        self._e, self.ctx, self.max_attempts = embedder, ctx, max_attempts
+
+    @property
+    def dim(self) -> int:
+        return self._e.dim
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return await call_with_retry(self.ctx, lambda: self._e.embed(texts), max_attempts=self.max_attempts, retry_on=_retryable)
 
 
 class DracoRetriever:
@@ -64,27 +100,3 @@ def register_tools(registry: ToolRegistry, retriever=None, web=None) -> list[str
                 raise ToolFailure("upstream_error", f"web search failed: {type(exc).__name__}", retryable=True) from exc
         names.append("web_search")
     return names
-
-
-def _inp(inp: Any) -> tuple[str, list[str] | None]:
-    if isinstance(inp, str):
-        return inp, None
-    if isinstance(inp, dict) and isinstance(inp.get("question") or inp.get("query"), str):
-        return inp.get("question") or inp["query"], inp.get("document_ids")
-    raise ContractError("input must be a question string or {'question': str, 'document_ids': [...]}")
-
-
-def pipeline_workload(pipeline):
-    """BOND RAGPipeline -> Draco Workload returning the Answer as a dict."""
-    async def run(ctx: ExecutionContext, inp: Any) -> dict:
-        ctx.check()
-        q, docs = _inp(inp)
-        return asdict(await pipeline.run(q, document_ids=docs))
-    return run
-
-
-def graph_workload(graph, **kw):
-    """Compiled BOND LangGraph -> Draco Workload (thread id, recursion-limit budget and interrupts handled by Draco's adapter)."""
-    from draco.adapters.langgraph import graph_workload as gw
-    return gw(graph, to_state=lambda x: {"question": _inp(x)[0], "document_ids": _inp(x)[1]},
-              from_state=lambda s: s.get("answer", s), **kw)

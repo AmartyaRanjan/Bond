@@ -1,8 +1,9 @@
 """BOND <-> LangGraph. Needs `pip install langgraph`.
 
-`build_rag_graph` wires BOND components into a graph: retrieve -> evaluate -> (rewrite -> retrieve)* -> [web] -> synthesize.
-State holds plain dicts so any checkpointer can serialise it. `rag_nodes` returns the bare node functions
-if you want to compose your own graph (e.g. an orchestrator that routes between a RAG agent and a web agent)."""
+`rag_nodes` returns BOND's RAG steps as LangGraph node functions (retrieve, evaluate, rewrite, web, synthesize) over `RAGState`.
+BOND does not build the graph: edges, loop limits, routing and checkpointing are LangGraph's (and Draco's) job, so you wire the
+nodes into your own graph. `should_continue` is the one RAG-specific predicate you will want on the evaluate edge.
+State holds plain dicts so any checkpointer can serialise it."""
 from __future__ import annotations
 
 import operator
@@ -16,7 +17,7 @@ from bond.rag.retrieve import rrf
 from bond.types import Assessment, Evidence
 
 try:
-    from langgraph.graph import END, START, StateGraph
+    import langgraph  # noqa: F401  (fail early with a clear message if missing)
 except ImportError as e:  # pragma: no cover
     raise MissingDependency("pip install langgraph") from e
 
@@ -73,25 +74,9 @@ def rag_nodes(retriever, evaluator, rewriter, synthesizer, web=None, k: int = 5)
     return {"retrieve": retrieve, "evaluate": evaluate, "rewrite": rewrite, "web": web_node, "synthesize": synthesize}
 
 
-def build_rag_graph(retriever, evaluator, rewriter, synthesizer, web=None, *, max_iterations: int = 3, k: int = 5, checkpointer=None):
-    n = rag_nodes(retriever, evaluator, rewriter, synthesizer, web, k)
-    g = StateGraph(RAGState)
-    for name, fn in n.items():
-        if name != "web" or web is not None:
-            g.add_node(name, fn)
-    g.add_edge(START, "retrieve")
-    g.add_edge("retrieve", "evaluate")
-    fallback = "web" if web is not None else "synthesize"
-
-    def after_eval(s: RAGState) -> str:
-        if s.get("assessment", {}).get("sufficient"):
-            return "synthesize"
-        return fallback if s.get("iterations", 0) >= max_iterations else "rewrite"
-
-    g.add_conditional_edges("evaluate", after_eval, {"synthesize": "synthesize", "rewrite": "rewrite", fallback: fallback})
-    g.add_conditional_edges("rewrite", lambda s: "retrieve" if s.get("queries") else fallback,
-                            {"retrieve": "retrieve", fallback: fallback})
-    if web is not None:
-        g.add_edge("web", "synthesize")
-    g.add_edge("synthesize", END)
-    return g.compile(checkpointer=checkpointer)
+def should_continue(state: RAGState, max_iterations: int = 3) -> str:
+    """Suggested edge after `evaluate`: "synthesize" if the evidence is sufficient, "limit" once `max_iterations` rounds
+    are used, else "rewrite"."""
+    if state.get("assessment", {}).get("sufficient"):
+        return "synthesize"
+    return "limit" if state.get("iterations", 0) >= max_iterations else "rewrite"
