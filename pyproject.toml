@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bond-rag"
+version = "0.1.0"
+description = "BOND: framework-neutral RAG building blocks (stores, HNSW, retrieval, evidence evaluation, query reformulation, citations, web search) with adapters for LangChain, LangGraph and Draco."
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+qdrant = ["qdrant-client>=1.9"]
+opensearch = ["opensearch-py[async]>=2.4"]
+postgres = ["psycopg[binary]>=3.1"]
+web = ["httpx>=0.27"]
+langchain = ["langchain-core>=0.3"]
+langgraph = ["langgraph>=0.2", "langchain-core>=0.3"]
+draco = ["draco-harness"]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bond"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-m \"not integration\""
+markers = ["integration: needs live Qdrant/OpenSearch/Postgres (docker compose up -d)"]
